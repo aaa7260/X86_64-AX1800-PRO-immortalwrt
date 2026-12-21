@@ -1,0 +1,434 @@
+#云编译公用核心
+name: WRT-CORE1
+
+on:
+  workflow_call:
+    inputs:
+      WRT_CONFIG:
+        required: true
+        type: string
+      WRT_THEME:
+        required: true
+        type: string
+      WRT_NAME:
+        required: true
+        type: string
+      WRT_SSID:
+        required: true
+        type: string
+      WRT_WORD:
+        required: true
+        type: string
+      WRT_IP:
+        required: true
+        type: string
+      WRT_PW:
+        required: true
+        type: string
+      WRT_REPO:
+        required: true
+        type: string
+      WRT_BRANCH:
+        required: true
+        type: string
+      WRT_SOURCE:
+        required: true
+        type: string
+      WRT_PACKAGE:
+        required: false
+        type: string
+      WRT_TEST:
+        required: false
+        type: string
+      WRT_USE_IPK:
+        required: false
+        type: string
+        default: "false"
+
+
+env:
+  GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+  WRT_CONFIG: ${{inputs.WRT_CONFIG}}
+  WRT_THEME: ${{inputs.WRT_THEME}}
+  WRT_NAME: ${{inputs.WRT_NAME}}
+  WRT_SSID: ${{inputs.WRT_SSID}}
+  WRT_WORD: ${{inputs.WRT_WORD}}
+  WRT_IP: ${{inputs.WRT_IP}}
+  WRT_PW: ${{inputs.WRT_PW}}
+  WRT_REPO: ${{inputs.WRT_REPO}}
+  WRT_BRANCH: ${{inputs.WRT_BRANCH}}
+  WRT_SOURCE: ${{inputs.WRT_SOURCE}}
+  WRT_PACKAGE: ${{inputs.WRT_PACKAGE}}
+  WRT_TEST: ${{inputs.WRT_TEST}}
+  WRT_USE_IPK: ${{inputs.WRT_USE_IPK}}
+
+jobs:
+  core:
+    name: ${{inputs.WRT_SOURCE}}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout Projects
+        uses: actions/checkout@main
+
+      - name: Initialization Environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt -yqq purge firefox
+          sudo -E apt -yqq update
+          sudo -E apt -yqq full-upgrade
+          sudo -E apt -yqq autoremove --purge
+          sudo -E apt -yqq autoclean
+          sudo -E apt -yqq clean
+          sudo -E apt -yqq install dos2unix python3-netifaces libfuse-dev python3-dev gnutls-dev libreadline-dev libacl1-dev libattr1-dev libpam0g-dev
+          # 临时伪装 Ubuntu 20.04
+          sudo cp /etc/os-release /etc/os-release.real
+          sudo tee /etc/os-release >/dev/null <<'EOF'
+          NAME="Ubuntu"
+          VERSION="20.04.6 LTS (Focal Fossa)"
+          ID=ubuntu
+          ID_LIKE=debian
+          PRETTY_NAME="Ubuntu 20.04.6 LTS"
+          VERSION_ID="20.04"
+          VERSION_CODENAME=focal
+          UBUNTU_CODENAME=focal
+          EOF
+
+          if [ -f /usr/bin/lsb_release ]; then
+            sudo mv /usr/bin/lsb_release /usr/bin/lsb_release.real
+          fi
+          printf '#!/bin/sh\necho "20.04"\n' | sudo tee /usr/bin/lsb_release >/dev/null
+          sudo chmod +x /usr/bin/lsb_release
+
+          
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+
+          # 恢复真实版本
+          sudo mv -f /etc/os-release.real /etc/os-release
+          if [ -f /usr/bin/lsb_release.real ]; then
+            sudo mv -f /usr/bin/lsb_release.real /usr/bin/lsb_release
+          else
+            sudo rm -f /usr/bin/lsb_release
+          fi
+          sudo -E systemctl daemon-reload
+          sudo -E timedatectl set-timezone "Asia/Shanghai"
+
+          sudo mkdir -p /mnt/build_wrt
+          sudo chown $USER:$USER /mnt/build_wrt
+          sudo ln -s /mnt/build_wrt $GITHUB_WORKSPACE/wrt
+
+
+      - name: Cleanup Disk Space
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # 强制删除大文件和目录
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /opt/pipx
+        
+          # 清理 Docker 镜像
+          sudo docker image prune -a -f
+        
+          # 卸载不必要的软件源包（加入 || true 忽略不存在的情况）
+          # 剔除了报错的 hhvm，并对可能不存在的包进行了容错处理
+          sudo apt-get -y purge azure-cli* google-cloud-sdk* ghc* zulu* mono-devel* || true
+        
+          # 深度清理缓存
+          sudo apt-get autoremove --purge -y
+          sudo apt-get clean
+        
+          # 检查剩余空间
+          echo "清理后的磁盘状态："
+          df -h
+          
+      - name: Initialization Values
+        run: |
+          echo "WRT_DATE=$(TZ=UTC-8 date +"%y.%m.%d-%H.%M.%S")" >> $GITHUB_ENV
+          echo "WRT_MARK=${GITHUB_REPOSITORY%%/*}" >> $GITHUB_ENV
+          echo "WRT_INFO=${WRT_SOURCE%%/*}" >> $GITHUB_ENV
+          echo "WRT_TARGET=$(grep -m 1 -oP '^CONFIG_TARGET_\K[\w]+(?=\=y)' ./Config/$WRT_CONFIG.txt)" >> $GITHUB_ENV
+          echo "WRT_KVER=none" >> $GITHUB_ENV
+          echo "WRT_LIST=none" >> $GITHUB_ENV
+
+      - name: Clone Code
+        run: |
+          git clone --depth=1 --single-branch --branch $WRT_BRANCH $WRT_REPO ./wrt/
+
+          cd ./wrt/ && echo "WRT_HASH=$(git log -1 --pretty=format:'%h')" >> $GITHUB_ENV
+
+          # ---------修改软件源为IPK（新增部分）-------#
+          #sed -i 's/.apk/.ipk/g' feeds.conf.default
+          if [ "${WRT_USE_IPK}" = "true" ]; then
+            echo "🔧 使用 IPK 源，正在替换 feeds.conf.default 中的 .apk → .ipk"
+            sed -i 's/\.apk/\.ipk/g' feeds.conf.default
+            echo "CONFIG_USE_APK=n" >> ./.config
+          else
+            echo "🔧 使用默认 APK 源，保持不变"
+          fi
+
+          
+          # GitHub Action 移除国内下载源
+          PROJECT_MIRRORS_FILE="./scripts/projectsmirrors.json"
+          if [ -f "$PROJECT_MIRRORS_FILE" ]; then
+            sed -i '/.cn\//d; /tencent/d; /aliyun/d' "$PROJECT_MIRRORS_FILE"
+          fi
+      
+# ========== 语言包处理 - 必须在 Clone Code 之后（确保 ./wrt 目录存在）；在 Check Scripts 之前（避免被dos2unix处理） ========== #
+
+      - name: Prepare Language Packs and istore_backend
+        run: |
+          # 创建目标目录结构
+          mkdir -p ./wrt/files/usr/lib/lua/luci/i18n/
+          mkdir -p ./wrt/files/usr/lib/lua/luci/controller/
+    
+          # 复制语言包文件（强制覆盖）
+          cp -vf "$GITHUB_WORKSPACE/Scripts/linkease.zh-cn.lmo" ./wrt/files/usr/lib/lua/luci/i18n/
+          cp -vf "$GITHUB_WORKSPACE/Scripts/quickstart.zh-cn.lmo" ./wrt/files/usr/lib/lua/luci/i18n/
+          cp -vf "$GITHUB_WORKSPACE/Scripts/unishare.zh-cn.lmo" ./wrt/files/usr/lib/lua/luci/i18n/
+    
+          # 复制istore_backend.lua并设置可执行权限（强制覆盖）
+          cp -vf "$GITHUB_WORKSPACE/Scripts/istore_backend.lua" ./wrt/files/usr/lib/lua/luci/controller/
+          chmod +x ./wrt/files/usr/lib/lua/luci/controller/istore_backend.lua
+    
+          # 验证复制结果
+          echo "语言包文件:"
+          ls -l ./wrt/files/usr/lib/lua/luci/i18n/
+          echo "istore_backend.lua文件:"
+          ls -l ./wrt/files/usr/lib/lua/luci/controller/istore_backend.lua
+          echo "文件已放置到固件中"
+
+      - name: Verify Language Pack and istore_backend Placement
+        run: |
+          # 验证语言包
+          echo "验证语言包:"
+          lmo_count=$(ls ./wrt/files/usr/lib/lua/luci/i18n/*.lmo 2>/dev/null | wc -l)
+          [ "$lmo_count" -eq 3 ] || {
+          echo "::error::语言包文件数量不正确，找到 $lmo_count 个，预期 3 个"
+          exit 1
+          }
+    
+          # 验证istore_backend.lua
+          echo "验证istore_backend.lua:"
+          ISTORE_FILE="./wrt/files/usr/lib/lua/luci/controller/istore_backend.lua"
+          if [ ! -f "$ISTORE_FILE" ]; then
+          echo "::error::istore_backend.lua 文件不存在"
+          exit 1
+          fi
+    
+          if [ ! -x "$ISTORE_FILE" ]; then
+          echo "::error::istore_backend.lua 文件不可执行"
+          exit 1
+          fi
+    
+          echo "验证通过：找到3个语言包文件，且istore_backend.lua存在且可执行"
+
+# ========== 以上语言包处理------以下原有编译步骤 ========== #
+
+      - name: Check Scripts
+        run: |
+          find ./ -maxdepth 3 -type f -iregex ".*\(txt\|sh\)$" -exec dos2unix {} \; -exec chmod +x {} \;
+
+      - name: Check Caches
+        id: check-cache
+        if: env.WRT_TEST != 'true'
+        uses: actions/cache@main
+        with:
+          key: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}-${{env.WRT_HASH}}
+          restore-keys: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}
+          path: |
+            ./wrt/.ccache
+            ./wrt/staging_dir/host*
+            ./wrt/staging_dir/tool*
+
+      - name: Update Caches
+        if: env.WRT_TEST != 'true'
+        run: |
+          if [ -d "./wrt/staging_dir" ]; then
+            find "./wrt/staging_dir" -type d -name "stamp" -not -path "*target*" | while read -r DIR; do
+              find "$DIR" -type f -exec touch {} +
+            done
+
+            mkdir -p ./wrt/tmp && echo "1" > ./wrt/tmp/.build
+
+            echo "toolchain skiped done!"
+          else
+            echo "caches missed!"
+          fi
+
+          if ${{steps.check-cache.outputs.cache-hit != 'true'}}; then
+            CACHE_LIST=$(gh cache list --key "$WRT_CONFIG-$WRT_INFO" | cut -f 1)
+            for CACHE_KEY in $CACHE_LIST; do
+              gh cache delete $CACHE_KEY
+            done
+
+            echo "caches cleanup done!"
+          fi
+
+      - name: Update Feeds
+        run: |
+          cd ./wrt/
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # -----------------------2025.07.10------------------------------------ #
+          ./scripts/feeds install python3-netifaces
+
+#-------------------------以下2025.07.05---添加补丁--------------------------------#
+      ##- name: Patch rstrip.sh
+        ##run: |
+          ##chmod +x $GITHUB_WORKSPACE/Scripts/patch_rstrip.sh
+          ##bash $GITHUB_WORKSPACE/Scripts/patch_rstrip.sh
+
+      ##- name: Check rstrip.sh patch
+        ##run: |
+          ##grep 'Skipping strip for \$1' ./wrt/scripts/rstrip.sh && echo "补丁已生效"
+          ##head -20 ./wrt/scripts/rstrip.sh
+
+      ##- name: Remove -Werror
+        ##run: |
+          ##chmod +x $GITHUB_WORKSPACE/Scripts/remove_werror.sh
+          ##bash $GITHUB_WORKSPACE/Scripts/remove_werror.sh
+#-------------------------以上2025.07.05---添加补丁--------------------------------#
+
+      - name: Custom Packages
+        run: |
+          cd ./wrt/package/
+
+          $GITHUB_WORKSPACE/Scripts/Packages.sh
+          $GITHUB_WORKSPACE/Scripts/Handles.sh
+
+#-------------------------以下2025.07.13---添加istore补丁--双“##”------------------------#
+      - name: Patch all Makefiles version format
+        run: |
+          chmod +x $GITHUB_WORKSPACE/Scripts/patch_luci_app_store.sh
+          cd ./wrt
+          $GITHUB_WORKSPACE/Scripts/patch_luci_app_store.sh
+#-------------------------以上2025.07.13---添加istore补丁--双“##”------------------------#
+
+#-------------------------以下2025.07.13---不再由 luci-app-openvpn-server 或 luci-app-socat 覆盖主程序包的 config，解决冲突------------------------#
+      - name: Patch config file overwrite conflicts
+        run: |
+          chmod +x $GITHUB_WORKSPACE/Scripts/patch_conflicts.sh
+          cd ./wrt
+          $GITHUB_WORKSPACE/Scripts/patch_conflicts.sh
+#-------------------------以上2025.07.13---不再由 luci-app-openvpn-server 或 luci-app-socat 覆盖主程序包的 config，解决冲突------------------------#
+
+      - name: Custom Settings
+        run: |
+          cd ./wrt/
+
+          if [[ "${WRT_CONFIG,,}" == *"test"* ]]; then
+            cat $GITHUB_WORKSPACE/Config/$WRT_CONFIG.txt >> .config
+          else
+            cat $GITHUB_WORKSPACE/Config/$WRT_CONFIG.txt $GITHUB_WORKSPACE/Config/GENERAL.txt >> .config
+          fi
+
+          $GITHUB_WORKSPACE/Scripts/Settings.sh
+
+          make defconfig -j$(nproc) && make clean -j$(nproc)
+
+      - name: Download Packages
+        if: env.WRT_TEST != 'true'
+        run: |
+          cd ./wrt/
+
+          make download -j$(nproc)
+
+      - name: Compile Firmware
+        if: env.WRT_TEST != 'true'
+        run: |
+          cd ./wrt/
+
+          make -j$(nproc) || make -j$(nproc) V=s
+          #make -j1 V=s
+
+# ========== 以下新增文件整理步骤 (启用取消2个“##”)========== #
+      ##- name: Organize Files
+        ##if: env.WRT_TEST != 'true'
+        ##run: |
+          ### 进入固件输出目录（使用绝对路径确保可靠性）
+          ##cd $GITHUB_WORKSPACE/wrt/bin/targets/*/*
+          ##cat sha256sums
+          
+          # 使用绝对路径复制配置文件
+          ##cp $GITHUB_WORKSPACE/wrt/.config build.config
+          
+          ### 创建包目录并收集IPK文件
+          ##mkdir -p packages
+          ##if [ -d "$GITHUB_WORKSPACE/wrt/bin/packages" ]; then
+            ##find $GITHUB_WORKSPACE/wrt/bin/packages -name "*.ipk" -exec mv -f {} packages/ \;
+          ##else
+            ##echo "Warning: No packages directory found at $GITHUB_WORKSPACE/wrt/bin/packages"
+          ##fi
+          
+          ### 打包并清理
+          ##tar -zcf Packages.tar.gz packages
+          ##rm -rf packages feeds.buildinfo version.buildinfo
+          
+          ### 设置环境变量（使用绝对路径）
+          ##echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
+# ========== 以上新增文件整理步骤 ========== #
+
+      - name: Machine Information
+        run: |
+          cd ./wrt/
+
+          echo "======================="
+          lscpu | grep -E "name|Core|Thread"
+          echo "======================="
+          df -h
+          echo "======================="
+          du -h --max-depth=1
+          echo "======================="
+
+      - name: Package Firmware
+        run: |
+          cd ./wrt/ && mkdir ./upload/
+
+          cp -f ./.config ./upload/Config-"$WRT_CONFIG"-"$WRT_INFO"-"$WRT_BRANCH"-"$WRT_DATE".txt
+
+          if [[ $WRT_TEST != 'true' ]]; then
+            echo "WRT_KVER=$(find ./bin/targets/ -type f -name "*.manifest" -exec grep -oP '^kernel - \K[\d\.]+' {} \;)" >> $GITHUB_ENV
+            echo "WRT_LIST=$(find ./bin/targets/ -type f -name "*.manifest" -exec grep -oP '^luci-(app|theme)[^ ]*' {} \; | tr '\n' ' ')" >> $GITHUB_ENV
+
+            find ./bin/targets/ -iregex ".*\(buildinfo\|json\|sha256sums\|packages\)$" -exec rm -rf {} +
+
+            for FILE in $(find ./bin/targets/ -type f -iname "*$WRT_TARGET*") ; do
+              EXT=$(basename $FILE | cut -d '.' -f 2-)
+              NAME=$(basename $FILE | cut -d '.' -f 1 | grep -io "\($WRT_TARGET\).*")
+              NEW_FILE="$WRT_INFO"-"$WRT_BRANCH"-"$NAME"-"$WRT_DATE"."$EXT"
+              mv -f $FILE ./upload/$NEW_FILE
+            done
+
+            find ./bin/targets/ -type f -exec mv -f {} ./upload/ \;
+
+            make clean -j$(nproc)
+          fi
+
+      - name: Release Firmware
+        uses: softprops/action-gh-release@master
+        with:
+          tag_name: ${{env.WRT_CONFIG}}-${{env.WRT_INFO}}-${{env.WRT_BRANCH}}-${{env.WRT_DATE}}
+          files: ./wrt/upload/*.*
+          body: |
+            这是个平台固件包，内含多个设备！
+            RE-SS-01-亚瑟-wifi、RE-CS-02-雅典娜-wifi
+            请注意选择你需要的设备固件！
+            不要问，刷就完事了！
+
+            全系带开源硬件加速，别问了！
+
+            源码：${{env.WRT_REPO}}
+            分支：${{env.WRT_BRANCH}}
+            提交：${{env.WRT_HASH}}
+
+            配置：${{env.WRT_CONFIG}}
+            平台：${{env.WRT_TARGET}}
+
+            登录地址：${{env.WRT_IP}}
+            登录密码：${{env.WRT_PW}}
+
+            WIFI名称：${{env.WRT_SSID}}
+            WIFI密码：${{env.WRT_WORD}}
+
+            内核版本：${{env.WRT_KVER}}
+            插件列表：${{env.WRT_LIST}}
