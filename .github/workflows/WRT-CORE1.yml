@@ -81,35 +81,8 @@ jobs:
           sudo -E apt -yqq autoclean
           sudo -E apt -yqq clean
           sudo -E apt -yqq install dos2unix python3-netifaces libfuse-dev python3-dev gnutls-dev libreadline-dev libacl1-dev libattr1-dev libpam0g-dev
-          # 临时伪装 Ubuntu 20.04
-          sudo cp /etc/os-release /etc/os-release.real
-          sudo tee /etc/os-release >/dev/null <<'EOF'
-          NAME="Ubuntu"
-          VERSION="20.04.6 LTS (Focal Fossa)"
-          ID=ubuntu
-          ID_LIKE=debian
-          PRETTY_NAME="Ubuntu 20.04.6 LTS"
-          VERSION_ID="20.04"
-          VERSION_CODENAME=focal
-          UBUNTU_CODENAME=focal
-          EOF
-
-          if [ -f /usr/bin/lsb_release ]; then
-            sudo mv /usr/bin/lsb_release /usr/bin/lsb_release.real
-          fi
-          printf '#!/bin/sh\necho "20.04"\n' | sudo tee /usr/bin/lsb_release >/dev/null
-          sudo chmod +x /usr/bin/lsb_release
-
-          
           sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
 
-          # 恢复真实版本
-          sudo mv -f /etc/os-release.real /etc/os-release
-          if [ -f /usr/bin/lsb_release.real ]; then
-            sudo mv -f /usr/bin/lsb_release.real /usr/bin/lsb_release
-          else
-            sudo rm -f /usr/bin/lsb_release
-          fi
           sudo -E systemctl daemon-reload
           sudo -E timedatectl set-timezone "Asia/Shanghai"
 
